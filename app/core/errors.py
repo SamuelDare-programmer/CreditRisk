@@ -1,5 +1,4 @@
-"""
-Custom exception handlers and error responses.
+"""Custom exception handlers and error responses.
 
 This module defines application-specific exceptions and error handling.
 """
@@ -15,10 +14,16 @@ class CreditRiskException(HTTPException):
 
 
 class ModelNotFoundError(CreditRiskException):
-    """Raised when a required ML model is not found."""
+    """Raised when required ML artefacts are not available."""
 
     def __init__(self) -> None:
-        super().__init__(status_code=500, detail="ML model not available")
+        super().__init__(
+            status_code=503,
+            detail=(
+                "Scoring service is currently unavailable. "
+                "Please check artifact health."
+            ),
+        )
 
 
 class InvalidInputError(CreditRiskException):

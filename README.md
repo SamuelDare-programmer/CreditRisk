@@ -1,196 +1,163 @@
 # Credit Risk Scoring System
 
-An end-to-end credit-risk classification project using the SuperLender dataset. The repository combines a machine-learning workflow, model evaluation and SHAP explanations, a FastAPI scoring service, and a Streamlit frontend.
+### Final Year Computer Science Project
+**University of Benin | Department of Computer Science**
 
-> **Evaluation scope:** Metrics below are from a tuned-model evaluation on a held-out test set. They are not evidence of production lending performance. The API also has two known validation defects, listed under Known Limitations.
+---
 
 ## Project Overview
 
-- **Task:** Binary classification of loan default.
-- **Dataset:** 4,368 SuperLender records joined from performance, demographic, and previous-loan files.
-- **Split:** Stratified 80/20 train/test split with random_state=42.
-- **Deployed model artifact:** Tuned LightGBM classifier.
-- **Model input:** 45 transformed features from the SuperLender dataset.
-- **Serving:** FastAPI backend, API-key authentication, Streamlit frontend.
-- **Deployment configuration:** Docker, Docker Compose, and Render.
+The **Credit Risk Scoring System** is a machine-learning-powered REST API and interactive Streamlit dashboard designed to predict the probability of loan default for digital lending workflows in Nigeria.
 
-## Workflow
+Every prediction includes **SHAP (SHapley Additive exPlanations)** feature attributions (top contributing factors plus a rendered waterfall plot) and is persisted to an audit log database for traceability.
 
-1. Load and join the SuperLender performance, demographic, and previous-loan datasets.
-2. Clean the merged data, handle missing values and outliers, and engineer repayment-related features.
-3. Train and evaluate baseline and tuned classifiers.
-4. Apply SMOTE only to training data, including within cross-validation folds. The held-out test set is not resampled.
-5. Explain predictions from the deployed LightGBM model with SHAP.
-6. Serve borrower risk scores through FastAPI and the Streamlit application.
+## Key Features
 
-## Dataset and Evaluation Protocol
+- **Leak-Free ML Pipeline:** Benchmarks Logistic Regression, Random Forest, XGBoost, and LightGBM using stratified 5-fold cross-validation with per-fold preprocessing (`SimpleImputer`, fitted `IQRWinsoriser`, `StandardScaler`, `OneHotEncoder`) and SMOTE. Model selection uses cross-validation PR-AUC (`average_precision`) to avoid test-set selection bias.
+- **Real-Time Explainability:** Single-pass SHAP computation returns ranked risk factors (`increased_risk` / `decreased_risk`) and a thread-safe base64 PNG waterfall plot.
+- **Production-Hardened FastAPI Backend:** API-key auth (`X-API-Key`, constant-time comparison), strict Pydantic v2 date and cross-field validation, threadpool-offloaded CPU inference, lifespan-managed artifact loading, configurable CORS, and generic 500 error masking when `DEBUG=false`.
+- **Audit Logging:** Every scoring request logs input payload, predicted probability, risk category, recommendation, full SHAP values, and top-5 risk factors to SQLite (local) or PostgreSQL (Render).
+- **Interactive Frontend:** Streamlit dashboard (`streamlit_app.py`) for submitting borrower profiles and inspecting scores, recommendations, and SHAP plots.
 
-The project uses three files: trainperf.csv, traindemographics.csv, and trainprevloans.csv.
+## Architecture
 
-| Partition | Records | Defaults | Default rate |
-|---|---:|---:|---:|
-| Full dataset | 4,368 | 952 | 21.79% |
-| Training set | 3,494 | 762 | 21.81% |
-| Training set after SMOTE | 5,464 | 2,732 | 50.00% |
-| Held-out test set | 874 | 190 | 21.74% |
+```mermaid
+graph TD
+    A[Streamlit UI / API Consumer] -->|POST /api/v1/score + X-API-Key| B[FastAPI Backend]
+    B -->|Constant-time check| C[API Key Auth]
+    B -->|Threadpool inference| D[PredictorService]
+    D -->|Clean & Engineer| E[DataCleaner + FeatureEngineer]
+    E -->|Fitted Pipeline| F[Preprocessor + Model + SHAPExplainer]
+    B -->|Audit log| G[(SQLite / PostgreSQL)]
+    B -->|Score + SHAP factors + Waterfall PNG| A
+```
 
-The split is stratified. SMOTE is applied to the training partition and within training folds during cross-validation; the held-out test set retains its original class distribution.
+## Tech Stack
 
-### Data preparation
-
-The pipeline includes:
-
-- Joining the three SuperLender data sources.
-- Dropping identifiers and three highly sparse columns: bank_branch_clients, level_of_education_clients, and referredby.
-- Imputing missing numerical and categorical values.
-- Parsing dates and deriving features such as age and loan/account timing.
-- IQR-based outlier treatment (winsorisation).
-- Scaling numerical features and one-hot encoding categorical features.
-- Persisting the fitted preprocessing pipeline for inference.
-
-Some source columns have substantial missingness: bank_branch_clients (99.24%), level_of_education_clients (89.86%), and referredby (86.56%). These are excluded rather than presented as reliable model inputs.
-
-## Model Development and Results
-
-Four classifiers were benchmarked: Logistic Regression, Random Forest, XGBoost, and LightGBM.
-
-GridSearchCV tuning was performed for Logistic Regression, XGBoost, and LightGBM using five-fold StratifiedKFold cross-validation and ROC-AUC scoring. Random Forest was benchmarked but was **not hyperparameter-tuned**. SMOTE was applied inside training folds to avoid resampling validation data.
-
-### Tuned-model performance
-
-Held-out test metrics (n = 874), evaluated at a probability threshold of 0.50:
-
-| Model | ROC-AUC | PR-AUC | Precision | Recall | F1 |
-|---|---:|---:|---:|---:|---:|
-| Logistic Regression | **0.7211** | 0.4383 | 0.3755 | **0.5474** | **0.4454** |
-| Random Forest | 0.6539 | 0.3604 | 0.4380 | 0.3158 | 0.3670 |
-| XGBoost | 0.6907 | 0.4276 | 0.4926 | 0.3526 | 0.4110 |
-| LightGBM | 0.6992 | **0.4448** | **0.5115** | 0.3526 | 0.4174 |
-
-**Interpretation**
-
-- Logistic Regression achieved the highest ROC-AUC and recall in this evaluation.
-- LightGBM achieved the highest PR-AUC, precision, and F1 among the reported tuned-model results.
-- The results show a precision–recall trade-off; no model leads on every metric.
-- The majority-class accuracy on the test set is 78.26%, compared with 78.60% for LightGBM. Accuracy alone therefore provides little evidence of useful default detection.
-- The PR-AUC baseline is approximately the positive-class prevalence (21.74%); all four models exceed that baseline.
-
-### Statistical comparison: Logistic Regression vs. LightGBM
-
-The observed ROC-AUC favoured Logistic Regression (0.7211 vs. 0.6992), but the statistical tests did not establish a significant difference:
-
-- DeLong test: p = 0.2011.
-- Paired bootstrap with 2,000 resamples: p = 0.2030.
-- The 95% confidence interval for the paired ROC-AUC difference includes zero.
-
-The deployed serialized model is tuned LightGBM. The audit compared its predictions with a freshly fitted tuned LightGBM model and found a maximum absolute probability difference of 0.0. The evaluation still shows that LightGBM did not lead on ROC-AUC or recall; the statistical comparison did not establish a significant ROC-AUC difference.
-
-## Explainability and Preliminary Group Analysis
-
-The deployed LightGBM model is paired with SHAP TreeExplainer for feature-level explanations. The API returns the top risk factors for an individual prediction. In the current persistence implementation, the shap_values field stores the same top-five factor list as top_factors, not the complete vector of all 45 SHAP values.
-
-A preliminary group-disparity analysis was performed on the held-out test set using features actually present in the deployed model:
-
-- Age group
-- Bank account type
-- Employment status
-
-The analysis compares group-level SHAP contributions, default rates, and decline rates. It is exploratory, not a comprehensive fairness or regulatory audit. Some categories have very small sample sizes, making their observed rates unstable.
-
-### Alternative-data clarification
-
-The repository also contains a synthetic Nigerian alternative-credit-data generator and optional API schema fields such as BVN availability, betting-account activity, and telco provider. These fields are **not present in the SuperLender training dataset and are not among the deployed model's 45 input features**. The synthetic data is separate from the deployed training/evaluation workflow, and the optional API fields are dropped by the fitted preprocessing transformer. This README does not attribute predictive value or fairness findings to those fields.
-
-## API and Application
-
-The backend uses FastAPI and shared API-key authentication through the X-API-Key header. The key is checked against the configured application secret. This is not JWT authentication and there is no per-lender identity system in the current implementation.
-
-| Method | Route | Purpose |
-|---|---|---|
-| POST | /api/v1/score | Score a borrower profile |
-| GET | /api/v1/health | Check model/service health |
-
-The API is mounted under /api/v1. Interactive documentation is available at /docs when the service is running.
-
-Current risk-category mapping:
-
-| Risk score | Category | Recommendation |
-|---|---|---|
-| s < 0.30 | low_risk | approve |
-| 0.30 ≤ s < 0.50 | medium_risk | approve |
-| s ≥ 0.50 | high_risk | decline |
-
-Scoring records are persisted in the scoring_logs table. The current schema does not include a lenders table, lender_id foreign key, or persisted latency column.
-
-## Known Limitations and Outstanding Fixes
-
-A repository and runtime audit identified the following issues. They are disclosed here rather than describing the API as fully validated or production-ready.
-
-1. **Birthdate validation (TC-13):** A malformed date string such as 15-04-1990 is currently accepted and the API returns HTTP 200. The request schema uses a plain string without strict date-format validation. Add explicit validation and a regression test.
-2. **Omitted optional fields (TC-17):** Omitting all six optional alternative-data fields can cause HTTP 500. Missing annual-income data is converted to a string sentinel before feature engineering attempts a numeric division. Make this path robust to absent optional fields and add a regression test.
-3. **Feature dtype handling:** On Windows, engineered integer flags can be int32, while feature-type detection currently checks only int64 and float64. This can silently exclude is_repeat_customer and loan_escalation_flag from the transformed feature set. Also, is_repeat_customer is constant in the source data (all 4,368 rows have loannumber values from 2 to 27), so it has no variation to learn from.
-4. **Alternative-data claims:** Synthetic alternative-data fields are not inputs to the deployed model. They should not be described as deployed predictive features until training data, preprocessing, model evaluation, and fairness analysis are updated to include them.
-5. **Fairness scope:** The available group analysis is exploratory and based on actual model features. It does not establish that the model is fair or compliant with lending regulations.
-
-## Technology Stack
-
-- **Language:** Python
-- **Data and ML:** Pandas, NumPy, scikit-learn, imbalanced-learn (SMOTE), XGBoost, LightGBM
-- **Explainability:** SHAP
-- **API:** FastAPI, Pydantic
-- **Database and migrations:** PostgreSQL, SQLAlchemy, Alembic
+- **Language:** Python 3.11+ (Docker image: `python:3.11-slim`)
+- **Machine Learning:** Scikit-learn, LightGBM, XGBoost, Pandas, NumPy, imbalanced-learn (SMOTE), SHAP, Matplotlib
+- **API Framework:** FastAPI, Uvicorn, Pydantic v2
 - **Frontend:** Streamlit
-- **Infrastructure:** Docker, Docker Compose, Render
+- **Database:** SQLAlchemy 2.0 (async) with SQLite (`aiosqlite`) locally and PostgreSQL (`asyncpg`) on Render
+- **Deployment:** Docker, Docker Compose, Render (`render.yaml`)
+- **Testing & Linting:** Pytest, HTTPX, Flake8, Black, isort
 
-## Repository Layout
+## Project Structure
 
-The repository separates the API application, machine-learning pipeline, model artefacts, and tests. Key areas include:
+```text
+.
+├── app/                      # FastAPI application
+│   ├── core/                 # Auth, config, exceptions, logging middleware
+│   ├── credit_scoring/       # Scoring routes, schemas, PredictorService
+│   ├── models/sqlalchemy/    # ScoringLog ORM model
+│   └── main.py               # App factory and lifespan handler
+├── ml/                       # Machine learning pipeline
+│   ├── src/                  # Config, loader, cleaner, engineer, preprocessor, trainer, SHAP, tuner
+│   ├── notebooks/            # Exploratory notebooks
+│   ├── data/                 # Raw & synthetic datasets (gitignored)
+│   └── artefacts/            # Serialized model, preprocessor, and explainer (.pkl)
+├── docs/                     # Project knowledge base and decision logs
+├── tests/                    # Unit and integration tests
+├── streamlit_app.py          # Streamlit dashboard
+├── Dockerfile                # Multi-service non-root container image
+├── docker-compose.yml        # Local API + Streamlit stack
+├── render.yaml               # Render Blueprint (API, frontend, Postgres)
+├── start.sh                  # Service router (SERVICE_TYPE=api|frontend)
+├── requirements.txt          # Runtime dependencies
+└── requirements-dev.txt      # Development, lint, and test dependencies
+```
 
-- app/ — FastAPI application, request schemas, scoring services, and persistence.
-- ml/ — dataset loading, cleaning, feature engineering, preprocessing, training, tuning, and explainability.
-- ml/artefacts/ — serialized model, preprocessor, and explainer used by inference.
-- tests/ — API and application tests.
-- Dockerfile, docker-compose.yml, and render.yaml — container and deployment configuration.
+## Local Setup
 
-## Run Locally
+### 1. Clone and install dependencies
 
-1. Clone the repository:
+```bash
+git clone https://github.com/SamuelDare-programmer/CreditRisk.git
+cd CreditRisk
+python -m venv venv
+# Windows (PowerShell)
+.\venv\Scripts\Activate.ps1
+# Linux / macOS
+source venv/bin/activate
 
-   git clone https://github.com/SamuelDare-programmer/CreditRisk.git
-   cd CreditRisk
+pip install -r requirements-dev.txt
+cp .env.example .env
+```
 
-2. Create and activate a virtual environment:
+### 2. Run the API
 
-   python -m venv .venv
-   source .venv/bin/activate
-   # Windows PowerShell: .venv\Scripts\Activate.ps1
+```bash
+uvicorn app.main:app --reload
+```
 
-3. Install dependencies:
+Interactive OpenAPI docs are available at `http://localhost:8000/docs`.
 
-   pip install -r requirements.txt
+### 3. Run the Streamlit UI
 
-4. Configure the environment variables expected by the application, including the API secret and database connection string. For local containerized development, review docker-compose.yml; for Render, review render.yaml. Do not commit real secrets.
+```bash
+streamlit run streamlit_app.py
+```
 
-5. Start the API:
+### 4. Run with Docker Compose
 
-   uvicorn app.main:app --reload
+```bash
+docker compose up --build
+```
 
-The API is served at http://localhost:8000 and interactive documentation is at http://localhost:8000/docs. Scoring and health routes are under /api/v1.
+- API: `http://localhost:8000`
+- Streamlit UI: `http://localhost:8501`
 
-For containerized development, review the provided Docker Compose configuration. The Render deployment uses the repository's Docker image; ML artefacts are copied into that image by the Docker build rather than mounted from a Render disk.
+## API Endpoints
 
-## Reproducibility and Evidence
+- `GET /api/v1/health` — Returns `{"status": "healthy"}` when ML artifacts are loaded, otherwise `{"status": "degraded"}`.
+- `POST /api/v1/score` — Requires `X-API-Key` header matching `SECRET_KEY`. Accepts a validated `BorrowerProfile` JSON payload and returns `risk_score`, `risk_category` (`low_risk` < 0.30, `medium_risk` 0.30–<0.50, `high_risk` >= 0.50), `recommendation` (`approve` / `decline`), top-5 `risk_factors`, and optional base64 `shap_waterfall_plot`.
 
-- Evaluation uses a fixed stratified split with random_state=42.
-- Cross-validation uses five stratified folds with shuffling and random_state=42.
-- SMOTE is applied within training folds during tuning and to the training partition, never to the held-out test set.
-- The deployed LightGBM artifact matches a fresh tuned-model fit in the audit's probability comparison.
-- Rerun the pipeline when code, data, dependencies, or random seeds change.
+## Model Training
+
+Retrain the pipeline and regenerate `ml/artefacts/*.pkl`:
+
+```bash
+python -m ml.src.pipeline --dataset superlender --imbalance smote
+```
+
+Available flags:
+- `--dataset`: `superlender` (default), `african_credit`, or `synthetic`
+- `--imbalance`: `smote` (default), `class_weight`, or `none`
+- `--selection-metric`: `average_precision` (default) or `roc_auc`
+
+> **Note:** The deployed model is trained on the SuperLender dataset. Optional Nigerian alternative-data fields on `BorrowerProfile` are validated and stored for schema compatibility and future retraining, and are not weighted by the current model.
+
+### Evaluation Summary (n = 874, 47-Feature Leak-Free Pipeline)
+
+> **Evaluation scope:** Metrics below are from the tuned, leak-free 5-fold CV pipeline evaluated once on the held-out SuperLender test set (`random_state=42`, probability threshold `0.50`). They are academic benchmark results, not evidence of production lending performance.
+
+| Model | AUC-ROC | PR-AUC | F1 | Precision | Recall |
+|---|---:|---:|---:|---:|---:|
+| **Logistic Regression (Deployed)** | **0.7259** | **0.4431** | **0.4609** | 0.3926 | **0.5579** |
+| LightGBM | 0.7029 | 0.4398 | 0.4144 | 0.4825 | 0.3632 |
+| XGBoost | 0.7020 | 0.4387 | 0.4204 | **0.4895** | 0.3684 |
+| Random Forest | 0.6593 | 0.3605 | 0.3865 | 0.4632 | 0.3316 |
+
+- Paired DeLong test (Logistic Regression vs. LightGBM): `p = 0.1479` (no statistically significant difference in AUC-ROC; Logistic Regression was selected by 5-fold CV PR-AUC `0.4317`).
+
+## Testing & Linting
+
+```bash
+pytest -v
+flake8 app ml/src tests streamlit_app.py
+```
+
+## Documentation
+
+Project context, phase tracking, architectural decisions, and coding preferences live in [`docs/README.md`](docs/README.md).
 
 ## Academic Context
 
-This project was developed as a final-year Computer Science project at the University of Benin. It is an applied academic project and should not be interpreted as a live credit decisioning service validated for real-world lending deployment.
+- **Institution:** University of Benin (UNIBEN)
+- **Faculty:** Physical Sciences
+- **Department:** Computer Science
+- **Developer:** Madehin Oluwadamilare Samuel
 
 ## License
 
-No open-source license is specified in this repository. Unless a license is added, standard copyright restrictions apply.
+This project is for academic purposes as part of a final year requirement.

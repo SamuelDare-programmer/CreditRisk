@@ -23,14 +23,6 @@ line_length = 88
 known_first_party = ["app"]
 skip = ["__init__.py"]
 
-[tool.flake8]
-max-line-length = 88
-extend-ignore = ["E203", "W503"]
-exclude = [
-    ".git",
-    "__pycache__",
-    "build",
-    "dist",
-    ".venv",
-    ".tox",
-]
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["venv", ".venv", ".git", "ml/data", "report_evidence", "docs"]

@@ -10,24 +10,30 @@ RUN apt-get update && apt-get install -y \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install Python dependencies
+# Copy runtime requirements and install Python dependencies
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code and ML pipeline
+# Copy only required application code, ML source, and serialized artefacts
 COPY app/ ./app/
-COPY ml/ ./ml/
+COPY ml/__init__.py ./ml/__init__.py
+COPY ml/src/ ./ml/src/
+COPY ml/artefacts/ ./ml/artefacts/
 COPY streamlit_app.py .
 
 # Create data directory for SQLite database
 RUN mkdir -p ./data
 
-# Expose ports for FastAPI (8000) and Streamlit (8501)
-EXPOSE 8000 8501
-
 # Copy and configure startup script
 COPY start.sh /start.sh
 RUN chmod +x /start.sh
 
-# Run the startup script
+# Run as a non-root user
+RUN adduser --disabled-password --gecos "" appuser \
+    && chown -R appuser:appuser /app /start.sh
+USER appuser
+
+# Expose ports for FastAPI (8000) and Streamlit (8501)
+EXPOSE 8000 8501
+
 CMD ["/start.sh"]

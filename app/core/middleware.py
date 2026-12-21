@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 class LoggingMiddleware(BaseHTTPMiddleware):
-    """Middleware that logs every HTTP request with method, path, status, and duration."""
+    """Middleware that logs every HTTP request with method, path, status, and time."""
 
     async def dispatch(self, request: Request, call_next):
         """Log request details and processing time."""

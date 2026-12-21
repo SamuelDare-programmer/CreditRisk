@@ -10,6 +10,7 @@ services:
     plan: free
     env: docker
     dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
     envVars:
       - key: SERVICE_TYPE
         value: api

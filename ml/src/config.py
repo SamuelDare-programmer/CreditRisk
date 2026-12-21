@@ -17,7 +17,9 @@ class PipelineConfig:
     """
 
     # --- Dataset paths (relative to project root) ---
-    superlender_demographics_path: str = "ml/data/loan_default_datasets/traindemographics.csv"
+    superlender_demographics_path: str = (
+        "ml/data/loan_default_datasets/traindemographics.csv"
+    )
     superlender_performance_path: str = "ml/data/loan_default_datasets/trainperf.csv"
     superlender_prevloans_path: str = "ml/data/loan_default_datasets/trainprevloans.csv"
     african_credit_train_path: str = "ml/data/african_credit_risk_datasets/Train.csv"

@@ -1,17 +1,20 @@
 """Model training and evaluation module for the credit risk ML pipeline.
 
 Trains four classifiers (Logistic Regression, Random Forest, XGBoost,
-LightGBM), evaluates them with stratified cross-validation and a held-out
-test set, and selects the best performer by AUC-ROC.
+LightGBM), evaluates them with leak-free stratified cross-validation and a
+held-out test set, and selects the best performer by CV score.
 """
 
 import logging
 import os
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import joblib
 import numpy as np
+import pandas as pd
 from lightgbm import LGBMClassifier
+from sklearn.base import clone
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -23,7 +26,8 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import StratifiedKFold, cross_validate
+from sklearn.pipeline import Pipeline
 from xgboost import XGBClassifier
 
 from ml.src.config import PipelineConfig
@@ -35,30 +39,33 @@ class ModelTrainer:
     """Trains, cross-validates, evaluates, and persists credit risk models.
 
     Four classifiers are initialised with reproducible hyper-parameters and
-    benchmarked on the same stratified splits.  After evaluation the best
-    model (by test AUC-ROC) can be retrieved and saved as a joblib artefact.
-
-    Attributes:
-        config: Pipeline configuration dataclass.
-        models: Dictionary mapping model names to sklearn-compatible
-            estimator instances.
-        cv_results: Per-model cross-validation results (populated after
-            ``train_all``).
-        evaluation_results: Per-model test-set metrics (populated after
-            ``evaluate_all``).
+    benchmarked on the same stratified splits. The winning model is selected
+    using cross-validation ``selection_metric`` (avoiding test-set selection
+    bias) and can be saved as a joblib artefact.
     """
 
-    def __init__(self, config: PipelineConfig, use_class_weights: bool = False) -> None:
+    def __init__(
+        self,
+        config: PipelineConfig,
+        use_class_weights: bool = False,
+        selection_metric: str = "average_precision",
+    ) -> None:
         """Initialise ModelTrainer with four pre-configured classifiers.
 
         Args:
-            config: Pipeline configuration providing ``random_state``
-                and ``cv_folds``.
-            use_class_weights: Whether to use class weights for models
-                to handle class imbalance (alternative to SMOTE).
+            config: Pipeline configuration providing ``random_state`` and
+                ``cv_folds``.
+            use_class_weights: Whether to use class weights instead of SMOTE.
+            selection_metric: CV metric used by ``get_best_model()``
+                (``"average_precision"`` for PR-AUC or ``"roc_auc"`` for AUC-ROC).
         """
+        if selection_metric not in {"average_precision", "roc_auc"}:
+            raise ValueError(
+                "selection_metric must be 'average_precision' or 'roc_auc'"
+            )
         self.config: PipelineConfig = config
         self.use_class_weights: bool = use_class_weights
+        self.selection_metric: str = selection_metric
         self.models: Dict[str, Any] = self._build_models()
         self.cv_results: Dict[str, Dict[str, Any]] = {}
         self.evaluation_results: Dict[str, Dict[str, Any]] = {}
@@ -73,43 +80,53 @@ class ModelTrainer:
         y_train: np.ndarray,
         X_train_unresampled: Optional[np.ndarray] = None,
         y_train_unresampled: Optional[np.ndarray] = None,
+        X_train_raw: Optional[pd.DataFrame] = None,
+        y_train_raw: Optional[pd.Series] = None,
+        column_transformer_factory: Optional[Callable[[], ColumnTransformer]] = None,
+        use_smote_in_cv: bool = True,
     ) -> Dict[str, Dict[str, Any]]:
         """Fit every model on the training set and run cross-validation.
 
-        For each model the method:
-            1. Sets dynamic class/imbalance weights if enabled.
-            2. Calls ``model.fit(X_train, y_train)``.
-            3. Runs ``_cross_validate`` with stratified k-fold.
-               To prevent leakage, SMOTE is applied inside each CV fold
-               if unresampled training data is provided.
-            4. Logs the mean CV AUC-ROC.
-
-        Args:
-            X_train: Transformed training features (post-SMOTE).
-            y_train: Resampled training labels.
-            X_train_unresampled: Transformed training features before SMOTE (optional, for CV).
-            y_train_unresampled: Training labels before SMOTE (optional, for CV).
-
-        Returns:
-            Dictionary ``{model_name: cv_result_dict}`` where each
-            result dict contains *mean*, *std*, and *per_fold_scores*.
+        When ``X_train_raw``, ``y_train_raw``, and ``column_transformer_factory``
+        are supplied, CV fits preprocessing, SMOTE (if enabled), and the
+        estimator strictly inside each fold for completely leak-free validation.
         """
         if self.use_class_weights:
-            # Estimate negative-to-positive ratio for XGBoost scale_pos_weight
-            neg_count = np.sum(y_train == 0)
-            pos_count = np.sum(y_train == 1)
+            neg_count = int(np.sum(y_train == 0))
+            pos_count = int(np.sum(y_train == 1))
             ratio = neg_count / max(pos_count, 1)
             if "XGBoost" in self.models:
                 self.models["XGBoost"].set_params(scale_pos_weight=ratio)
                 logger.info("Set XGBoost scale_pos_weight = %.4f", ratio)
 
         for name, model in self.models.items():
-            logger.info("Training %s …", name)
+            logger.info("Training %s ...", name)
             model.fit(X_train, y_train)
 
-            # If unresampled data is passed, run CV on it with SMOTE inside each fold
-            if X_train_unresampled is not None and y_train_unresampled is not None:
-                logger.info("Running CV on unresampled data with SMOTE inside folds for %s", name)
+            if (
+                X_train_raw is not None
+                and y_train_raw is not None
+                and column_transformer_factory is not None
+            ):
+                logger.info(
+                    "Running leak-free CV (prep%s inside folds) for %s",
+                    " + SMOTE" if use_smote_in_cv else "",
+                    name,
+                )
+                cv_result = self._cross_validate(
+                    model,
+                    X_train_raw,
+                    y_train_raw.to_numpy()
+                    if isinstance(y_train_raw, pd.Series)
+                    else y_train_raw,
+                    use_smote=use_smote_in_cv,
+                    column_transformer_factory=column_transformer_factory,
+                )
+            elif X_train_unresampled is not None and y_train_unresampled is not None:
+                logger.info(
+                    "Running CV on unresampled data with SMOTE inside folds for %s",
+                    name,
+                )
                 cv_result = self._cross_validate(
                     model, X_train_unresampled, y_train_unresampled, use_smote=True
                 )
@@ -118,12 +135,15 @@ class ModelTrainer:
                 cv_result = self._cross_validate(
                     model, X_train, y_train, use_smote=False
                 )
-                
+
             self.cv_results[name] = cv_result
 
             logger.info(
-                "%s — CV AUC-ROC: %.4f (± %.4f)",
+                "%s — CV AUC-ROC: %.4f | CV PR-AUC: %.4f (selected %s: %.4f +/- %.4f)",
                 name,
+                cv_result["roc_auc_mean"],
+                cv_result["pr_auc_mean"],
+                self.selection_metric,
                 cv_result["mean"],
                 cv_result["std"],
             )
@@ -133,87 +153,58 @@ class ModelTrainer:
     def evaluate_all(
         self, X_test: np.ndarray, y_test: np.ndarray
     ) -> Dict[str, Dict[str, Any]]:
-        """Evaluate every trained model on the held-out test set.
-
-        Metrics computed per model:
-            - AUC-ROC
-            - F1 score
-            - Precision
-            - Recall
-            - Log-loss
-            - Confusion matrix
-
-        Args:
-            X_test: Transformed test features.
-            y_test: True test labels.
-
-        Returns:
-            Dictionary ``{model_name: metrics_dict}``.
-        """
+        """Evaluate every trained model on the held-out test set."""
         for name, model in self.models.items():
             metrics = self._compute_metrics(model, X_test, y_test)
             self.evaluation_results[name] = metrics
 
-        # Log a comparison table
         self._log_comparison_table()
-
         return self.evaluation_results
 
     def get_best_model(self) -> Tuple[str, Any]:
-        """Select the model with the highest test AUC-ROC.
+        """Select the best model by CV ``selection_metric`` (not test-set score).
 
         Returns:
             Tuple of ``(model_name, model_instance)``.
 
         Raises:
-            RuntimeError: If ``evaluate_all`` has not been called.
+            RuntimeError: If neither ``train_all`` nor ``evaluate_all`` has run.
         """
-        if not self.evaluation_results:
+        if not self.cv_results:
             raise RuntimeError(
-                "No evaluation results available. "
-                "Call evaluate_all() before get_best_model()."
+                "No cross-validation results available. "
+                "Call train_all() before get_best_model()."
             )
 
         best_name: str = max(
-            self.evaluation_results,
-            key=lambda n: self.evaluation_results[n]["pr_auc"],
+            self.cv_results,
+            key=lambda n: self.cv_results[n]["mean"],
         )
         best_model = self.models[best_name]
 
         logger.info(
-            "Best model: %s (PR-AUC: %.4f)",
+            "Best model (by CV %s): %s (CV %.4f)",
+            self.selection_metric,
             best_name,
-            self.evaluation_results[best_name]["pr_auc"],
+            self.cv_results[best_name]["mean"],
         )
         return best_name, best_model
 
     def save_model(self, model: Any, path: Optional[str] = None) -> None:
-        """Serialise a trained model to disk with joblib.
-
-        Args:
-            model: The sklearn-compatible estimator to persist.
-            path: Destination file path.  Falls back to
-                ``config.model_save_path`` when *None*.
-        """
+        """Serialise a trained model to disk with joblib."""
         save_path: str = path or self.config.model_save_path
         os.makedirs(os.path.dirname(save_path), exist_ok=True)
         joblib.dump(model, save_path)
 
         file_size_kb = os.path.getsize(save_path) / 1024
-        logger.info(
-            "Model saved to %s (%.1f KB)", save_path, file_size_kb
-        )
+        logger.info("Model saved to %s (%.1f KB)", save_path, file_size_kb)
 
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
 
     def _build_models(self) -> Dict[str, Any]:
-        """Construct the four classifier instances.
-
-        Returns:
-            Ordered dictionary of ``{name: estimator}``.
-        """
+        """Construct the four classifier instances."""
         rs: int = self.config.random_state
         use_cw = self.use_class_weights
 
@@ -238,9 +229,7 @@ class ModelTrainer:
                 max_depth=3,
                 n_estimators=200,
                 random_state=rs,
-                use_label_encoder=False,
                 eval_metric="logloss",
-                # scale_pos_weight is set dynamically during training if use_cw is True
             ),
             "LightGBM": LGBMClassifier(
                 learning_rate=0.01,
@@ -254,77 +243,75 @@ class ModelTrainer:
         }
 
     def _cross_validate(
-        self, model: Any, X: np.ndarray, y: np.ndarray, use_smote: bool = False
+        self,
+        model: Any,
+        X: np.ndarray | pd.DataFrame,
+        y: np.ndarray,
+        use_smote: bool = False,
+        column_transformer_factory: Optional[Callable[[], ColumnTransformer]] = None,
     ) -> Dict[str, Any]:
-        """Run stratified k-fold cross-validation for a single model.
-
-        To prevent target leakage, SMOTE is applied only inside each training split
-        (not the validation split) if ``use_smote`` is True.
-
-        Args:
-            model: An unfitted sklearn-compatible estimator.
-            X: Feature array.
-            y: Target array.
-            use_smote: Whether to apply SMOTE within each CV fold.
-
-        Returns:
-            Dictionary with keys *mean*, *std*, and *per_fold_scores*
-            representing AUC-ROC across folds.
-        """
+        """Run stratified k-fold cross-validation for a single model."""
         skf = StratifiedKFold(
             n_splits=self.config.cv_folds,
             shuffle=True,
             random_state=self.config.random_state,
         )
 
+        estimator = clone(model)
         if use_smote:
             from imblearn.over_sampling import SMOTE
             from imblearn.pipeline import Pipeline as ImbPipeline
-            
-            # Wrap the model in an imblearn Pipeline so SMOTE is applied per-fold
-            cv_model = ImbPipeline([
-                ("smote", SMOTE(
-                    random_state=self.config.random_state,
-                    k_neighbors=self.config.smote_k_neighbors
-                )),
-                ("model", model)
-            ])
-        else:
-            cv_model = model
 
-        scores: np.ndarray = cross_val_score(
-            cv_model, X, y, cv=skf, scoring="roc_auc"
+            steps = []
+            if column_transformer_factory is not None:
+                steps.append(("prep", column_transformer_factory()))
+            steps.append(
+                (
+                    "smote",
+                    SMOTE(
+                        random_state=self.config.random_state,
+                        k_neighbors=self.config.smote_k_neighbors,
+                    ),
+                )
+            )
+            steps.append(("model", estimator))
+            cv_model = ImbPipeline(steps)
+        elif column_transformer_factory is not None:
+            cv_model = Pipeline(
+                [("prep", column_transformer_factory()), ("model", estimator)]
+            )
+        else:
+            cv_model = estimator
+
+        cv_out = cross_validate(
+            cv_model,
+            X,
+            y,
+            cv=skf,
+            scoring=["roc_auc", "average_precision"],
+        )
+
+        roc_scores = cv_out["test_roc_auc"]
+        pr_scores = cv_out["test_average_precision"]
+        selected_scores = (
+            pr_scores if self.selection_metric == "average_precision" else roc_scores
         )
 
         return {
-            "mean": float(np.mean(scores)),
-            "std": float(np.std(scores)),
-            "per_fold_scores": scores.tolist(),
+            "mean": float(np.mean(selected_scores)),
+            "std": float(np.std(selected_scores)),
+            "per_fold_scores": selected_scores.tolist(),
+            "roc_auc_mean": float(np.mean(roc_scores)),
+            "roc_auc_std": float(np.std(roc_scores)),
+            "pr_auc_mean": float(np.mean(pr_scores)),
+            "pr_auc_std": float(np.std(pr_scores)),
         }
 
     @staticmethod
     def _compute_metrics(
         model: Any, X_test: np.ndarray, y_test: np.ndarray
     ) -> Dict[str, Any]:
-        """Compute classification metrics on a test set.
-
-        Metrics:
-            - ``auc_roc``: Area Under the ROC Curve
-            - ``f1``: F1 score (binary)
-            - ``precision``: Precision (binary)
-            - ``recall``: Recall (binary)
-            - ``log_loss``: Logarithmic loss
-            - ``confusion_matrix``: 2×2 confusion matrix as a list
-
-        Args:
-            model: A fitted estimator exposing ``predict`` and
-                ``predict_proba``.
-            X_test: Test features.
-            y_test: True test labels.
-
-        Returns:
-            Dictionary of metric names to their values.
-        """
+        """Compute classification metrics on a test set."""
         y_pred: np.ndarray = model.predict(X_test)
         y_proba: np.ndarray = model.predict_proba(X_test)[:, 1]
 
@@ -340,7 +327,10 @@ class ModelTrainer:
 
     def _log_comparison_table(self) -> None:
         """Log a formatted comparison table of all evaluation results."""
-        header = f"{'Model':<22} {'AUC-ROC':>8} {'PR-AUC':>8} {'F1':>8} {'Prec':>8} {'Recall':>8} {'LogLoss':>8}"
+        header = (
+            f"{'Model':<22} {'AUC-ROC':>8} {'PR-AUC':>8} "
+            f"{'F1':>8} {'Prec':>8} {'Recall':>8} {'LogLoss':>8}"
+        )
         separator = "-" * len(header)
 
         logger.info("\n%s\n%s", header, separator)

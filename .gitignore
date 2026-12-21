@@ -130,7 +130,10 @@ dmypy.json
 
 # Data files
 ml/data/
+data/
 *.csv
+*.db
+*.sqlite*
 *.pkl
 *.joblib
 
@@ -143,6 +146,9 @@ saved_models/
 # IDE
 .vscode/
 .idea/
+
+# Office lock files
+~$*
 
 # OS
 .DS_Store

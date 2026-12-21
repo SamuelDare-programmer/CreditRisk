@@ -26,13 +26,5 @@ matplotlib>=3.7.0
 # HTTP Client (for Streamlit -> API calls)
 requests>=2.31.0
 
-# Development
+# Environment
 python-dotenv==1.0.0
-black==23.11.0
-isort==5.12.0
-flake8==6.1.0
-
-# Testing
-httpx>=0.25.0
-pytest>=7.4.0
-pytest-asyncio>=0.21.0

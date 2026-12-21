@@ -1,12 +1,14 @@
 """Pydantic schemas for credit scoring feature.
 
 This module defines request and response models for the credit scoring API,
-including input validation constraints and Nigerian alternative data fields.
+including strict ISO date validation, cross-field business rules, and
+Nigerian alternative data fields.
 """
 
+from datetime import date
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -24,8 +26,10 @@ class BorrowerProfile(BaseModel):
     """
 
     # --- Demographics ---
-    birthdate: str = Field(..., description="Date of birth (YYYY-MM-DD)")
-    bank_account_type: str = Field(..., description="Account type, e.g. savings, current")
+    birthdate: date = Field(..., description="Date of birth (YYYY-MM-DD)")
+    bank_account_type: str = Field(
+        ..., description="Account type, e.g. savings, current"
+    )
     bank_name_clients: str = Field(..., description="Bank name, e.g. gt bank")
     longitude_gps: float = Field(..., ge=-180, le=180, description="GPS longitude")
     latitude_gps: float = Field(..., ge=-90, le=90, description="GPS latitude")
@@ -39,8 +43,10 @@ class BorrowerProfile(BaseModel):
     termdays: int = Field(..., gt=0, description="Loan term in days")
 
     # --- Request timestamps ---
-    approveddate: str = Field(..., description="Approval date (YYYY-MM-DD)")
-    creationdate: str = Field(..., description="Application creation date (YYYY-MM-DD)")
+    approveddate: date = Field(..., description="Approval date (YYYY-MM-DD)")
+    creationdate: date = Field(
+        ..., description="Application creation date (YYYY-MM-DD)"
+    )
 
     # --- Historical Credit Behaviour (defaults for new customers) ---
     prev_loan_count: int = Field(0, ge=0)
@@ -71,6 +77,31 @@ class BorrowerProfile(BaseModel):
         None, gt=0, description="Annual income (NGN)"
     )
 
+    @model_validator(mode="after")
+    def validate_business_rules(self) -> "BorrowerProfile":
+        """Enforce cross-field financial and temporal invariants."""
+        if self.totaldue < self.loanamount:
+            raise ValueError("totaldue must be greater than or equal to loanamount")
+        if self.approveddate < self.creationdate:
+            raise ValueError("approveddate must be on or after creationdate")
+        if self.birthdate >= self.creationdate:
+            raise ValueError("birthdate must be earlier than creationdate")
+        age_years = (
+            self.approveddate.year
+            - self.birthdate.year
+            - (
+                (self.approveddate.month, self.approveddate.day)
+                < (self.birthdate.month, self.birthdate.day)
+            )
+        )
+        if age_years < 18 or age_years > 100:
+            raise ValueError("applicant age must be between 18 and 100 years")
+        if self.prev_late_repayment_count > self.prev_loan_count:
+            raise ValueError(
+                "prev_late_repayment_count cannot exceed prev_loan_count"
+            )
+        return self
+
 
 class RiskFactor(BaseModel):
     """Explains a single feature's impact on credit risk."""
@@ -84,7 +115,9 @@ class RiskScoreResponse(BaseModel):
     """Response model for risk score prediction."""
 
     risk_score: float = Field(..., ge=0, le=1, description="Default probability")
-    risk_category: str = Field(..., description="low_risk, medium_risk, or high_risk")
+    risk_category: str = Field(
+        ..., description="low_risk, medium_risk, or high_risk"
+    )
     recommendation: str = Field(..., description="approve or decline")
     risk_factors: List[RiskFactor]
     shap_waterfall_plot: Optional[str] = Field(

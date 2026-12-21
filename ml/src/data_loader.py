@@ -54,7 +54,7 @@ class DataLoader(ABC):
 
 
 class SuperLenderLoader(DataLoader):
-    """Loads and merges the SuperLender datasets (Performance, Demographics, PrevLoans)."""
+    """Loads and merges SuperLender tables (Performance, Demographics, PrevLoans)."""
 
     def load(self) -> Tuple[pd.DataFrame, pd.Series]:
         """Load and merge SuperLender tables.
@@ -85,7 +85,9 @@ class SuperLenderLoader(DataLoader):
             # Remove duplicate customer entries in demographics (keep first)
             demo_df = demo_df.drop_duplicates(subset=["customerid"])
         except FileNotFoundError:
-            logger.warning("Demographics file not found. Proceeding without demographics.")
+            logger.warning(
+                "Demographics file not found. Proceeding without demographics."
+            )
             demo_df = pd.DataFrame(columns=["customerid"])
 
         # Load previous loans
@@ -117,7 +119,10 @@ class SuperLenderLoader(DataLoader):
 
         if not agg_prev_df.empty:
             merged_df = pd.merge(merged_df, agg_prev_df, on="customerid", how="left")
-            logger.info("Merged previous loan aggregations: post-merge shape %s", merged_df.shape)
+            logger.info(
+                "Merged previous loan aggregations: post-merge shape %s",
+                merged_df.shape,
+            )
 
             # Fill missing previous loan features with 0 for new customers
             prev_cols = [c for c in agg_prev_df.columns if c != "customerid"]
@@ -127,7 +132,8 @@ class SuperLenderLoader(DataLoader):
         target = merged_df["good_bad_flag"].map({"Good": 0, "Bad": 1})
         if target.isnull().any():
             logger.warning(
-                "Null target values detected after mapping. Imputing based on totaldue vs loanamount."
+                "Null target values detected after mapping. "
+                "Imputing based on totaldue vs loanamount."
             )
             # Fallback: if totaldue is unpaid, label as Bad (1)
             target = target.fillna(1)
@@ -246,7 +252,12 @@ class SyntheticLoader(DataLoader):
         y = 1 - df["loan_status"]
 
         # Drop columns used for mock generations and API responses to prevent leakage
-        mock_cols = ["loan_status", "mock_probability", "mock_credit_score", "mock_risk_band"]
+        mock_cols = [
+            "loan_status",
+            "mock_probability",
+            "mock_credit_score",
+            "mock_risk_band",
+        ]
         drop_cols = [col for col in mock_cols if col in df.columns]
         X = df.drop(columns=drop_cols)
 

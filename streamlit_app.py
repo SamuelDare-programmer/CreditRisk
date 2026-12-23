@@ -343,6 +343,26 @@ if submitted:
                     )
                     img_bytes = base64.b64decode(data["shap_waterfall_plot"])
                     st.image(img_bytes, use_container_width=True)
+                    with st.expander("ℹ️ How to interpret this SHAP diagram"):
+                        st.markdown(
+                            "- **Base value `E[f(X)]` (bottom):** The model's average "
+                            "starting prediction (in log-odds) across the reference "
+                            "borrower population before considering this applicant.\n"
+                            "- **Final value `f(x)` (top):** The resulting log-odds "
+                            "score for this applicant after adding all feature "
+                            "contributions (mapped to the Risk Score percentage).\n"
+                            "- **Red bars (`+`, pointing right):** Features that "
+                            "**increased** predicted default risk relative to the "
+                            "average borrower.\n"
+                            "- **Blue bars (`−`, pointing left):** Features that "
+                            "**decreased** predicted default risk relative to the "
+                            "average borrower.\n"
+                            "- **Bar length:** The magnitude of impact — longer bars "
+                            "had a stronger effect on the final decision.\n"
+                            "- **Grey values on the left:** The applicant's "
+                            "standardized (scaled) feature values passed into the "
+                            "model; the bottom row sums the remaining smaller features."
+                        )
                     st.markdown("<br>", unsafe_allow_html=True)
 
                 # Row 3: Risk Factors
